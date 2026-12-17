@@ -13,8 +13,8 @@ dans l'API (le dashboard `ocr-decision` le conserve comme référence de mesure)
 |---|---|---|---|
 | `pdf-text` | extraction couche texte PDF native | ~0 (gratuit, exact) | 1.00 |
 | `rapidocr` | OCR CPU local (PP-OCRv6 multi, ONNX) | bas | tableaux 1.00, imprimé 0.90, form 0.64, cases 0.00 |
-| `ai-vision` | gateway api-llm-custom (déjà déployée) | moyen | imprimé 0.98, tableau blanc 0.96, cases 0.55 |
-| `ai-thinking` | gateway api-llm-custom (déjà déployée) | plus élevé | cases 0.80, imprimé 0.99 |
+| `ai-vision` | gateway api-llm-custom (déjà déployée) | moyen | imprimé 0.98, tableau blanc 0.96, cases 0.00 (prompt générique) |
+| `ai-thinking` | gateway api-llm-custom (déjà déployée) | plus élevé | cases 0.09 (prompt générique), imprimé 0.99 |
 
 ## Cascade de routage (police : `policy.py`, pur et déterministe)
 
@@ -25,6 +25,19 @@ dans l'API (le dashboard `ocr-decision` le conserve comme référence de mesure)
 3. **Sinon** → sonde `rapidocr` CPU gratuite. Si confiance moyenne < 0.75
    (`SEUIL_ESCALADE`) → escalade gateway. Les imprimés simples restent sur le
    CPU (confiance mesurée 0.96-0.98 sur le dataset).
+
+**v1.1 — seconde décision `policy.refine`** avant le seuil : marqueurs de
+cases ou motifs de retour postal bruités → `ai-thinking` ; groupes de champs
+ou fonctions, annotations courtes bruitées sur fond coloré → `ai-vision`.
+Le mode fast remplace thinking par vision. Les signaux sont heuristiques,
+non calibrés, notamment pour le français administratif. Ni chemin, ni hash,
+ni GT ne participent au choix. Pas de détecteur universel de manuscrit.
+La confiance OCR ne mesure pas la couverture. La gateway reçoit une consigne
+par type. Après une escalade, `meta.sonde_confidence` et `meta.probe_seconds`
+tracent le passage CPU. Échec ou sortie vide : repli CPU non mis en cache,
+`meta.failed_escalation` indique la cible. Un hint direct ne lance pas de sonde
+avant un appel gateway. Les scans PDF gardent leurs pages suivantes sur CPU
+(`meta.page_engines`, limite 20 pages, `meta.truncated`).
 
 Déduplication par md5 : rejeu identique → réponse cachée (cache en mémoire,
 clé = contenu + hint + qualité).
@@ -49,7 +62,7 @@ curl -F "file=@lettre.jpg" -F "hint=handwriting" https://.../ocr
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python fastapi uvicorn python-multipart \
     pypdfium2 rapidocr onnxruntime httpx pytest
-.venv/bin/python -m pytest test_router.py -q   # 14 tests
+.venv/bin/python -m pytest test_router.py -q
 .venv/bin/uvicorn app:app --host 0.0.0.0 --port 8951
 ```
 
@@ -88,7 +101,7 @@ bash deploy.sh   # idempotent : secret + ConfigMap versionnée + apply + rollout
 - `policy.py` — politique de routage (forces mesurées, coûts, hints) — pur.
 - `engines.py` — adapters moteur (PDF text, RapidOCR, gateway).
 - `app.py` — API FastAPI (cascade, escalade, cache md5).
-- `test_router.py` — 14 tests (policy pur + intégration API sur dataset réel).
+- `test_router.py` — tests (policy pur + intégration API sur dataset réel).
 
 ## Limites connues
 
@@ -100,3 +113,7 @@ bash deploy.sh   # idempotent : secret + ConfigMap versionnée + apply + rollout
 - PDF scannés : sonde page par page, escalade sur la première page seulement
   (garde-fou coût) — un PDF scanné long peut donc garder des pages CPU.
 - Cache en mémoire (process) : pas de persistance au redémarrage.
+
+## Rejeu local hors production
+
+`.venv/bin/python verify_routes.py branch` : API multipart en processus, fichiers anonymisés par nom uniquement, vraie gateway (coût), sans cache ni hint. Nécessite les répertoires voisins `ocr-router-eval` et `api-ocr`. Les captures contiennent des données personnelles et restent dans le répertoire temporaire privé affiché. Comparaison au run1 historique, pas à un échantillon indépendant.
