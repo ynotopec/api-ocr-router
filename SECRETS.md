@@ -1,14 +1,17 @@
-# Secrets — ocr-router
+# Secrets — api-ocr-router
 
-Aucun secret en dur dans le repo. `deploy.sh` crée le secret gateway de façon idempotente :
+Le service utilise ensemble `OCR_GATEWAY_BASE_URL` (HTTPS) et `OCR_GATEWAY_API_KEY`.
+En l’absence des deux variables, `gateway_config.py` lit uniquement `model.base_url`
+et `model.api_key` de `~/.hermes/config.yaml` avec PyYAML. Une paire partielle est
+refusée. Les erreurs des moteurs ne sont pas détaillées dans les réponses HTTP.
 
-```bash
-# clé lue depuis ~/.hermes/config.yaml (première occurrence api_key:)
-kubectl -n demo1 create secret generic ocr-router-gateway \
-  --from-literal=api-key="<clé gateway, hors repo>"
-```
+`bash deploy.sh` conserve le Secret existant. Si absent, il vérifie que l’URL
+correspond au manifeste et transmet la clé à `kubectl` sur stdin, sans argument
+sensible. Le pod reçoit la clé via `secretKeyRef`. Restreindre les droits RBAC
+sur les Secrets et les pods. Ne jamais versionner la configuration locale.
 
-- `ocr-router-gateway` : clé API de la gateway `api-llm-custom` (modèles ai-vision / ai-thinking).
-- Le base URL (`https://api-llm-custom.ailab.infocepo.com/v1`) n'est pas sensible : il est en clair dans `k8s/02-deployment.yaml` (env `OCR_GATEWAY_BASE_URL`).
-
-Rotation : `kubectl -n demo1 delete secret ocr-router-gateway` puis relancer `deploy.sh`.
+Rotation dans `demo1` : mettre à jour `api-key` du Secret `ocr-router-gateway`
+via le gestionnaire de secrets du cluster, puis `kubectl -n demo1 rollout restart deployment/ocr-router`
+et `kubectl -n demo1 rollout status deployment/ocr-router`. Vérifier une requête
+avec `hint=form` sur une image non sensible avant de révoquer l’ancienne clé.
+`/health` ne teste pas l’authentification gateway.

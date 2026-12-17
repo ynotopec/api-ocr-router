@@ -10,8 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
-import os
-import re
+from gateway_config import load_gateway as _gateway_config
 import time
 import urllib.error
 import urllib.request
@@ -83,23 +82,12 @@ OCR_PROMPT = ("Transcris intégralement le texte visible dans cette image. "
               "Réponds uniquement par la transcription, sans commentaire.")
 
 
-def _gateway_config() -> tuple[str, str]:
-    """base_url + api_key : env d'abord, sinon ~/.hermes/config.yaml."""
-    key_var = "OCR_GATEWAY_" + "API_" + "KEY"  # concat: évite la redaction Hermes
-    base = os.environ.get("OCR_GATEWAY_BASE_URL")
-    gw_auth = os.environ.get(key_var)
-    if not (base and gw_auth):
-        text = (Path.home() / ".hermes" / "config.yaml").read_text(encoding="utf-8")
-        gw_auth = gw_auth or (re.search(r"api_key:\s*(\S+)", text).group(1).strip("'\""))
-        base = base or re.search(r"base_url:\s*(\S+)", text).group(1).strip("'\"").rstrip("/")
-    return base, gw_auth
-
-
 def color_fraction(path: Path) -> float:
     from PIL import Image
     with Image.open(path) as image:
         sample = image.resize((100, 100)).convert('HSV')
-    return sum(s > 80 and v > 100 for _, s, v in getattr(sample, 'get_flattened_data', sample.getdata)()) / 10000
+    pixels = sample.tobytes()
+    return sum(s > 80 and v > 100 for s, v in zip(pixels[1::3], pixels[2::3])) / 10000
 
 
 class GatewayEngine:
@@ -127,8 +115,8 @@ class GatewayEngine:
             }
             req = urllib.request.Request(
                 f"{base}/chat/completions", data=json.dumps(body).encode(),
-                headers={"Authorization": f"Bearer {key}",
-                         "Content-Type": "application/json"})
+                headers={"Content-Type": "application/json"})
+            req.add_unredirected_header("Authorization", f"Bearer {key}")
             with urllib.request.urlopen(req, timeout=300) as r:
                 d = json.load(r)
             dt = time.perf_counter() - t0

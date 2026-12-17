@@ -17,7 +17,6 @@ Lancer : .venv/bin/uvicorn app:app --host 0.0.0.0 --port 8951
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import tempfile
 import time
@@ -35,7 +34,7 @@ app = FastAPI(
     title="OCR Router",
     version="1.1.0",
     description=("Route OCR sans GPU : extraction PDF native, RapidOCR CPU, "
-                 "gateway API. DécisionTraçable dans chaque réponse."),
+                 "gateway API. Décision traçable dans chaque réponse."),
 )
 
 SEUIL_ESCALADE = policy.SEUIL_ESCALADE          # confiance RapidOCR moyenne sous laquelle on escalade
@@ -192,7 +191,7 @@ def _process(data: bytes, filename: str, hint: str | None, hint_type,
         if not result.text.strip() and not result.error:
             raise HTTPException(502, 'Sortie OCR vide')
         if result.error:
-            raise HTTPException(502, f"moteur {result.engine}: {result.error}")
+            raise HTTPException(502, f"moteur {result.engine} indisponible")
         resp = {"text": result.text, "engine": result.engine,
                 "doc_type": dec.doc_type.value, "routing_confidence": dec.confidence,
                 "ocr_confidence": result.confidence, "reason": dec.reason,
