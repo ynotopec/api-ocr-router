@@ -102,6 +102,7 @@ bash deploy.sh   # idempotent : secret + ConfigMap versionnée + apply + rollout
 - `engines.py` — adapters moteur (PDF text, RapidOCR, gateway).
 - `app.py` — API FastAPI (cascade, escalade, cache md5).
 - `test_router.py` — tests (policy pur + intégration API sur dataset réel).
+- `verify_routes.py` — rejeu multipart local hors production, sans cache ni hint.
 
 ## Limites connues
 
