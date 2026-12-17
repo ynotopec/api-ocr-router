@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 import engines
@@ -130,6 +131,17 @@ async def ocr(file: UploadFile = File(...),
         cached["cached"] = True
         return JSONResponse(cached)
 
+    # Blocant : threadpool pour que la boucle d'événements (donc /health et
+    # les probes) reste réactive pendant un OCR long (sinon liveness tue le
+    # pod au milieu d'un appel gateway de 30-60 s).
+    resp = await run_in_threadpool(_process, data, file.filename or "",
+                                   hint, hint_type, quality, digest, cache_key)
+    return JSONResponse(resp)
+
+
+def _process(data: bytes, filename: str, hint: str | None, hint_type,
+             quality: str, digest: str, cache_key: tuple) -> dict:
+    """Exécution lourde du routage + OCR. Lève HTTPException comme avant."""
     t0 = time.perf_counter()
     is_pdf = _sniff_pdf(data)
     with tempfile.NamedTemporaryFile(delete=False,
@@ -146,7 +158,7 @@ async def ocr(file: UploadFile = File(...),
         dec = policy.decide(feats)
 
         if dec.engine == Engine.PDF_TEXT:
-            result = _run_engine(dec, tmp, _mime(file.filename or "", data), quality)
+            result = _run_engine(dec, tmp, _mime(filename, data), quality)
         elif is_pdf:
             # PDF scanné : rendu des pages -> sonde RapidOCR page par page
             import pypdfium2 as pdfium
@@ -182,7 +194,7 @@ async def ocr(file: UploadFile = File(...),
                     result.meta = {**(r2.meta or {}), "escaladed_from": "rapidocr",
                                    "sonde_confidence": round(conf, 3), "pages": pages}
         else:
-            result = _run_engine(dec, tmp, _mime(file.filename or "", data), quality)
+            result = _run_engine(dec, tmp, _mime(filename, data), quality)
 
         if result.error:
             raise HTTPException(502, f"moteur {result.engine}: {result.error}")
@@ -192,6 +204,6 @@ async def ocr(file: UploadFile = File(...),
                 "seconds": result.seconds, "total_seconds": round(time.perf_counter() - t0, 2),
                 "meta": result.meta, "cached": False, "md5": digest}
         _cache[cache_key] = resp
-        return JSONResponse(resp)
+        return resp
     finally:
         tmp.unlink(missing_ok=True)
