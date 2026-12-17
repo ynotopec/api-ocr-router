@@ -10,7 +10,7 @@ Cascade efficiente :
 3. Sinon -> sonde RapidOCR CPU ; si confiance faible (< SEUIL_ESCALADE)
    ou type fragile -> escalade gateway (qualité d'abord).
 
-Standard : OpenAPI auto (Swagger /docs), multipart ou JSON base64,
+Standard : OpenAPI auto (Swagger /docs), multipart,
 réponse JSON avec provenance du routage (moteur, type, raison, confiance).
 
 Lancer : .venv/bin/uvicorn app:app --host 0.0.0.0 --port 8951
@@ -33,12 +33,12 @@ from policy import Decision, DocFeatures, DocType, Engine
 
 app = FastAPI(
     title="OCR Router",
-    version="1.0.0",
+    version="1.1.0",
     description=("Route OCR sans GPU : extraction PDF native, RapidOCR CPU, "
                  "gateway API. DécisionTraçable dans chaque réponse."),
 )
 
-SEUIL_ESCALADE = 0.75          # confiance RapidOCR moyenne sous laquelle on escalade
+SEUIL_ESCALADE = policy.SEUIL_ESCALADE          # confiance RapidOCR moyenne sous laquelle on escalade
 MAX_PDF_PAGES = 20             # garde-fou PDF scanné
 _rapidocr = engines.RapidOcrEngine()
 _gateway = engines.GatewayEngine()
@@ -60,31 +60,27 @@ def _mime(name: str, data: bytes) -> str:
     return "application/octet-stream"
 
 
-def _run_engine(dec: Decision, tmp: Path, mime: str, quality: str) -> engines.EngineResult:
-    """Exécute le moteur choisi, avec escalade si la sonde CPU est peu fiable."""
-    if dec.engine == Engine.PDF_TEXT:
-        text, nchars = engines.extract_pdf_text(tmp)
-        return engines.EngineResult(text=text, engine=Engine.PDF_TEXT.value,
-                                    seconds=0.0, confidence=1.0,
-                                    meta={"chars": nchars})
-    if dec.engine == Engine.RAPIDOCR:
-        res = _rapidocr.run(tmp)
-        if (res.error is None and res.confidence is not None
-                and res.confidence < SEUIL_ESCALADE):
-            # escalade : la sonde CPU n'est pas fiable sur ce document
-            model = (Engine.GATEWAY_THINKING if quality == "best"
-                     else Engine.GATEWAY_VISION)
-            r2 = _gateway.run(model.value, tmp, mime)
-            if r2.error is None:
-                r2.meta = {**(r2.meta or {}), "escaladed_from": "rapidocr",
-                           "sonde_confidence": round(res.confidence, 3)}
-                return r2
-        return res
-    # gateway direct (hint manuscrit/cases/tableau blanc/formulaire)
-    model = dec.engine.value
-    if quality == "fast" and model == Engine.GATEWAY_THINKING.value:
-        model = Engine.GATEWAY_VISION.value
-    return _gateway.run(model, tmp, mime)
+def _image(dec: Decision, tmp: Path, mime: str, quality: str):
+    if not dec.probe:
+        return dec, _gateway.run(dec.engine.value, tmp, mime, dec.doc_type.value)
+    cpu = _rapidocr.run(tmp)
+    if cpu.error:
+        return dec, cpu
+    color = engines.color_fraction(tmp) if dec.doc_type in (DocType.UNKNOWN, DocType.SCANNED_PDF) else 0
+    final = policy.refine(dec, cpu.text, cpu.confidence, color, quality)
+    cpu.meta = {**(cpu.meta or {}), 'sonde_confidence': cpu.confidence,
+                'probe_seconds': cpu.seconds}
+    if final.engine == Engine.RAPIDOCR:
+        return final, cpu
+    remote = _gateway.run(final.engine.value, tmp, mime, final.doc_type.value)
+    if remote.error or not remote.text.strip():
+        cpu.meta['failed_escalation'] = final.engine.value
+        if not cpu.text.strip():
+            cpu.error = 'Aucun moteur ne fournit de texte'
+        return Decision(Engine.RAPIDOCR, final.doc_type, 0.3,
+                        final.reason + ' ; échec gateway, repli CPU'), cpu
+    remote.meta = {**cpu.meta, **(remote.meta or {}), 'escaladed_from': 'rapidocr'}
+    return final, remote
 
 
 @app.get("/health")
@@ -149,8 +145,12 @@ def _process(data: bytes, filename: str, hint: str | None, hint_type,
         tf.write(data)
         tmp = Path(tf.name)
     try:
+        if not is_pdf and hint_type == DocType.NATIVE_PDF:
+            raise HTTPException(422, "native-pdf exige un PDF")
         if is_pdf:
             text, nchars = engines.extract_pdf_text(tmp)
+            if hint_type == DocType.NATIVE_PDF and not text.strip():
+                raise HTTPException(422, 'PDF sans couche texte')
             feats = DocFeatures(is_pdf=True, pdf_has_text_layer=nchars > 50,
                                 pdf_text_chars=nchars, hint=hint_type, quality=quality)
         else:
@@ -158,44 +158,39 @@ def _process(data: bytes, filename: str, hint: str | None, hint_type,
         dec = policy.decide(feats)
 
         if dec.engine == Engine.PDF_TEXT:
-            result = _run_engine(dec, tmp, _mime(filename, data), quality)
+            result = engines.EngineResult(text, Engine.PDF_TEXT.value, 0.0, 1.0, meta={"chars": nchars})
         elif is_pdf:
-            # PDF scanné : rendu des pages -> sonde RapidOCR page par page
+            # Une seule requête distante au maximum. Ne jamais jeter les pages CPU.
             import pypdfium2 as pdfium
-            pdf = pdfium.PdfDocument(str(tmp))
-            pages = min(len(pdf), MAX_PDF_PAGES)
-            texts, confs = [], []
-            for i in range(pages):
-                pil = pdf[i].render(scale=200 / 72).to_pil()
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as pf:
-                    pil.save(pf.name)
-                    r = _rapidocr.run(pf.name)
-                    Path(pf.name).unlink(missing_ok=True)
-                if r.error:
-                    raise HTTPException(502, f"RapidOCR page {i + 1}: {r.error}")
-                texts.append(r.text)
-                if r.confidence is not None:
-                    confs.append(r.confidence)
-            text = "\n\n".join(texts)
-            conf = sum(confs) / len(confs) if confs else None
-            result = engines.EngineResult(text=text, engine=Engine.RAPIDOCR.value,
-                                          seconds=0.0, confidence=conf,
-                                          meta={"pages": pages})
-            if conf is not None and conf < SEUIL_ESCALADE:
-                model = Engine.GATEWAY_THINKING if quality == "best" else Engine.GATEWAY_VISION
-                # escalade sur la première page representative (garde-fou coût)
-                pil = pdf[0].render(scale=200 / 72).to_pil()
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as pf:
-                    pil.save(pf.name)
-                    r2 = _gateway.run(model.value, pf.name, "image/png")
-                    Path(pf.name).unlink(missing_ok=True)
-                if r2.error is None:
-                    result = r2
-                    result.meta = {**(r2.meta or {}), "escaladed_from": "rapidocr",
-                                   "sonde_confidence": round(conf, 3), "pages": pages}
+            with pdfium.PdfDocument(str(tmp)) as pdf, tempfile.TemporaryDirectory() as folder:
+                pages = min(len(pdf), MAX_PDF_PAGES)
+                if not pages:
+                    raise HTTPException(422, 'PDF sans pages')
+                results = []
+                image = Path(folder) / 'page.png'
+                for i in range(pages):
+                    pdf[i].render(scale=200 / 72).to_pil().save(image)
+                    if i == 0:
+                        dec, page = _image(dec, image, 'image/png', quality)
+                    else:
+                        page = _rapidocr.run(image)
+                    if page.error or (i == 0 and not page.text.strip() and page.engine != Engine.RAPIDOCR.value):
+                        raise HTTPException(502, f'OCR page {i + 1} indisponible')
+                    results.append(page)
+                result = results[0]
+                result.text = '\n\n'.join(p.text for p in results)
+                result.seconds = round(sum(p.seconds for p in results), 2)
+                result.meta = {**(result.meta or {}), 'pages': pages,
+                               'truncated': pages < len(pdf),
+                               'page_engines': [p.engine for p in results]}
+                if pages > 1:
+                    result.confidence = None
+                    dec.reason += ' (page 1 ; suivantes sur CPU)'
         else:
-            result = _run_engine(dec, tmp, _mime(filename, data), quality)
+            dec, result = _image(dec, tmp, _mime(filename, data), quality)
 
+        if not result.text.strip() and not result.error:
+            raise HTTPException(502, 'Sortie OCR vide')
         if result.error:
             raise HTTPException(502, f"moteur {result.engine}: {result.error}")
         resp = {"text": result.text, "engine": result.engine,
@@ -203,7 +198,8 @@ def _process(data: bytes, filename: str, hint: str | None, hint_type,
                 "ocr_confidence": result.confidence, "reason": dec.reason,
                 "seconds": result.seconds, "total_seconds": round(time.perf_counter() - t0, 2),
                 "meta": result.meta, "cached": False, "md5": digest}
-        _cache[cache_key] = resp
+        if not (result.meta or {}).get('failed_escalation'):
+            _cache[cache_key] = resp
         return resp
     finally:
         tmp.unlink(missing_ok=True)

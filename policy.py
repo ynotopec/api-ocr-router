@@ -3,8 +3,7 @@
 Principe : décider le moteur le moins coûteux qui suffit, en cascade.
 1. Signaux structurels gratuits d'abord (couche texte PDF -> extraction directe).
 2. Hint explicite de l'appelant (le signal le plus fiable, gratuit).
-3. Défaut : RapidOCR (CPU gratuit) ; escalade API à l'exécution si la confiance
-   mesurée par le moteur CPU est faible (détecte manuscrit/complexité non typés).
+3. Défaut : RapidOCR (CPU gratuit) ; escalade API à l'exécution selon la structure et la confiance.
 
 Aucun appel ML pour la décision elle-même : le routage est quasi gratuit.
 
@@ -20,6 +19,8 @@ des moteurs gateway sont extrapolées (aucun moteur manuscrit mesuré hors GPU).
 """
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass
 from enum import Enum
 
@@ -49,9 +50,9 @@ STRENGTHS: dict[Engine, dict[str, float]] = {
     Engine.RAPIDOCR:        {"printed_image": 0.90, "table": 1.00, "form": 0.64,
                              "checkbox": 0.00, "scanned_pdf": 0.85},
     Engine.GATEWAY_VISION:  {"printed_image": 0.98, "table": 0.95, "form": 0.66,
-                             "checkbox": 0.55, "whiteboard": 0.96, "scanned_pdf": 0.89},
+                             "checkbox": 0.00, "whiteboard": 0.96, "scanned_pdf": 0.89},
     Engine.GATEWAY_THINKING: {"printed_image": 0.99, "table": 0.92, "form": 0.64,
-                              "checkbox": 0.80, "whiteboard": 0.71, "scanned_pdf": 0.90},
+                              "checkbox": 0.09, "whiteboard": 0.71, "scanned_pdf": 0.90},
 }
 
 # Coût relatif (latence relative ; 1 = le moins cher). Pour la pondération.
@@ -75,7 +76,7 @@ HINT_ROUTE: dict[DocType, Engine] = {
     DocType.TABLE: Engine.RAPIDOCR,             # 100 % réf/montants mesurés
     DocType.FORM: Engine.GATEWAY_VISION,        # 66 % vs 64 % CPU, plus rapide que thinking
     DocType.HANDWRITING: Engine.GATEWAY_THINKING,  # meilleur qualité disponible sans GPU
-    DocType.CHECKBOX: Engine.GATEWAY_THINKING,     # 80 % vs 55 % vision
+    DocType.CHECKBOX: Engine.GATEWAY_THINKING,     # 9 % vs 0 % vision (prompt générique)
     DocType.WHITEBOARD: Engine.GATEWAY_VISION,     # couverture 96 %, plus rapide
     DocType.UNKNOWN: Engine.RAPIDOCR,
 }
@@ -105,7 +106,7 @@ def decide(f: DocFeatures) -> Decision:
     """Renvoie la décision de routage. Pur, déterministe, sans I/O."""
     # 0) Hint explicite de l'appelant : le signal le plus fiable, gratuit.
     if f.hint is not None:
-        engine = HINT_ROUTE[f.hint]
+        engine = best_engine_for(f.hint, f.quality)
         probe = engine == Engine.RAPIDOCR
         return Decision(engine, f.hint, 0.95,
                         f"type demandé explicitement ({f.hint.value})", probe=probe)
@@ -129,9 +130,42 @@ def decide(f: DocFeatures) -> Decision:
 
 def best_engine_for(t: DocType, quality: str = "balanced") -> Engine:
     """Point d'entrée simple : quel moteur pour un type de document connu."""
-    if quality == "fast":
-        # Le moins cher qui reste acceptable ; gateway seulement si CPU trop faible.
-        return Engine.RAPIDOCR if t not in FRAGILE_FOR_RAPIDOCR else Engine.GATEWAY_VISION
-    if quality == "best":
-        return Engine.GATEWAY_THINKING if t not in (DocType.NATIVE_PDF,) else Engine.PDF_TEXT
-    return HINT_ROUTE.get(t, Engine.RAPIDOCR)
+    engine = HINT_ROUTE[t]
+    if quality == "fast" and engine == Engine.GATEWAY_THINKING:
+        return Engine.GATEWAY_VISION
+    return engine
+
+
+SEUIL_ESCALADE = 0.75
+
+
+def refine(initial: Decision, text: str, confidence: float | None,
+           color_fraction: float, quality: str) -> Decision:
+    """Deuxième décision pure. Scores de routage heuristiques, non calibrés."""
+    if not initial.probe:
+        return initial
+    if initial.doc_type in (DocType.UNKNOWN, DocType.SCANNED_PDF):
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        clean = unicodedata.normalize('NFKD', text.lower()).encode('ascii', 'ignore').decode()
+        tokens = set(re.findall(r'[a-z]+', clean))
+        def route(kind, why):
+            return Decision(best_engine_for(kind, quality), kind, 0.8, why)
+
+        postal = re.search(r'la\s*poste|recommande|recorded delivery', clean)
+        refusal = re.search(r'unclaimed|refus[eé]|inconnu|non reclame|illegible|inaccessible', clean)
+        if (len(re.findall(r'☑|☒|☐|\[[ xX]?\]', text)) >= 2 or
+                (postal and refusal and confidence is not None and confidence < 0.95)):
+            return route(DocType.CHECKBOX, 'Cases multiples ou motifs de retour postal sur scan bruité')
+        fields = tokens & {'nom','prenom','adresse','profession','nationalite','fonction','naissance','telephone'}
+        roles = tokens & {'president','presidente','secretaire','tresorier','tresoriere'}
+        if len(fields) >= 4 or (len(roles) >= 3 and sum(':' in l for l in lines) >= 3):
+            return route(DocType.FORM, 'Champs d’identité ou liste structurée de fonctions')
+        if (color_fraction >= 0.05 and len(lines) >= 12 and
+                sum(len(l) <= 24 for l in lines) >= len(lines)*0.7 and
+                confidence is not None and confidence < 0.92):
+            return route(DocType.WHITEBOARD, 'Zones colorées, nombreuses annotations courtes et bruitées')
+    if not text.strip() or confidence is None or confidence < SEUIL_ESCALADE:
+        engine = Engine.GATEWAY_THINKING if quality == 'best' else Engine.GATEWAY_VISION
+        return Decision(engine, initial.doc_type, 0.6, 'Sonde CPU vide ou confiance insuffisante')
+    return Decision(Engine.RAPIDOCR, initial.doc_type, initial.confidence,
+                    'Sonde CPU suffisante, pas de signal fragile' if initial.doc_type == DocType.UNKNOWN else initial.reason)

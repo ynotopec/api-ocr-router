@@ -64,7 +64,7 @@ class RapidOcrEngine:
         try:
             res = self._ensure()(str(image_path))
             dt = time.perf_counter() - t0
-            txts = [str(t) for t in res.txts if str(t).strip()]
+            txts = [str(t) for t in (res.txts if res.txts is not None else []) if str(t).strip()]
             scores = [float(s) for s in res.scores] if res.scores is not None else []
             text = "\n".join(txts)
             conf = sum(scores) / len(scores) if scores else None
@@ -95,18 +95,31 @@ def _gateway_config() -> tuple[str, str]:
     return base, gw_auth
 
 
+def color_fraction(path: Path) -> float:
+    from PIL import Image
+    with Image.open(path) as image:
+        sample = image.resize((100, 100)).convert('HSV')
+    return sum(s > 80 and v > 100 for _, s, v in getattr(sample, 'get_flattened_data', sample.getdata)()) / 10000
+
+
 class GatewayEngine:
     """Appel OpenAI-compatible vers la gateway (ai-vision / ai-thinking)."""
 
-    def run(self, model: str, image_path: str | Path, mime: str = "image/png") -> EngineResult:
+    def run(self, model: str, image_path: str | Path, mime: str = "image/png",
+            kind: str = "unknown") -> EngineResult:
         t0 = time.perf_counter()
         try:
             base, key = _gateway_config()
             img_b64 = base64.b64encode(Path(image_path).read_bytes()).decode()
+            prompt = OCR_PROMPT + {
+                'checkbox': ' Pour chaque case visible, une ligne par option : [x] si marquée, [ ] si vide, [?] si illisible, suivi du libellé français exact sur la même ligne. Conserve les accents. Ne déduis aucun choix du contexte.',
+                'form': ' Respecte les lignes et colonnes, les noms propres et les champs manuscrits. Ne complète rien par supposition.',
+                'whiteboard': ' Lis chaque note manuscrite et chaque post-it, une note par ligne, colonne par colonne.'
+            }.get(kind, '')
             body = {
                 "model": model,
                 "messages": [{"role": "user", "content": [
-                    {"type": "text", "text": OCR_PROMPT},
+                    {"type": "text", "text": prompt},
                     {"type": "image_url",
                      "image_url": {"url": f"data:{mime};base64,{img_b64}"}}]}],
                 "temperature": 0,

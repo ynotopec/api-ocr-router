@@ -150,7 +150,7 @@ def test_ocr_image_imprimee_sonde_rapidocr(server):
                                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
     with urllib.request.urlopen(req, timeout=120) as r:
         d = json.load(r)
-    assert d["engine"] in ("rapidocr", "ai-vision", "ai-thinking")
+    assert d["engine"] == "rapidocr"
     assert len(d["text"]) > 50
     # rejeu identique -> cache (déduplication md5)
     req2 = urllib.request.Request(f"{server}/ocr", data=body,
@@ -176,3 +176,55 @@ def test_hint_invalide_rejete(server):
         pytest.fail("hint invalide devrait renvoyer 422")
     except urllib.error.HTTPError as e:
         assert e.code == 422
+
+
+@pytest.mark.parametrize('text,conf,color,expected', [
+    ('[ ] Oui\n[x] Non', .99, 0, Engine.GATEWAY_THINKING),
+    ('Nom Prénom Adresse Téléphone', .98, 0, Engine.GATEWAY_VISION),
+    ('note\n' * 20, .84, .2, Engine.GATEWAY_VISION),
+    ('note\n' * 20, .84, 0, Engine.RAPIDOCR),
+    ('La Poste est fermée', .89, 0, Engine.RAPIDOCR),
+    ('Adresse de notre président', .97, .3, Engine.RAPIDOCR),
+    ('Montant 123', .75, 0, Engine.RAPIDOCR),
+    ('Montant 123', .74, 0, Engine.GATEWAY_VISION),
+    ('', None, 0, Engine.GATEWAY_VISION),
+])
+def test_refine(text, conf, color, expected):
+    initial = policy.decide(DocFeatures())
+    assert policy.refine(initial, text, conf, color, 'balanced').engine == expected
+
+
+def test_hint_priority():
+    initial = policy.decide(DocFeatures(hint=DocType.TABLE))
+    assert policy.refine(initial, '[x] A [ ] B', .99, 0, 'balanced').engine == Engine.RAPIDOCR
+    assert policy.decide(DocFeatures(hint=DocType.CHECKBOX, quality='fast')).engine == Engine.GATEWAY_VISION
+
+
+def test_fallback_retry(monkeypatch, tmp_path):
+    import app as api
+    from engines import EngineResult
+    from PIL import Image
+    path = tmp_path / 'blank.png'
+    Image.new('RGB', (32, 32)).save(path)
+    monkeypatch.setattr(api._rapidocr, 'run', lambda *_: EngineResult('[x] A [ ] B', 'rapidocr', 1, .99))
+    monkeypatch.setattr(api._gateway, 'run', lambda *_: EngineResult('', 'ai-thinking', 1, None))
+    cache = {}
+    monkeypatch.setattr(api, '_cache', cache)
+    d = api._process(path.read_bytes(), path.name, None, None, 'balanced', 'test', ('test',))
+    assert d['engine'] == 'rapidocr' and d['meta']['failed_escalation'] == 'ai-thinking'
+    assert not cache
+
+
+def test_scan_preserves_pages(monkeypatch, tmp_path):
+    import app as api
+    from engines import EngineResult
+    from PIL import Image
+    path = tmp_path / 'scan.pdf'
+    img = Image.new('RGB', (64, 64), 'white')
+    img.save(path, save_all=True, append_images=[img])
+    monkeypatch.setattr(api._rapidocr, 'run', lambda *_: EngineResult('CPU', 'rapidocr', 1, .4))
+    monkeypatch.setattr(api._gateway, 'run', lambda *_: EngineResult('vision', 'ai-vision', 2, None))
+    monkeypatch.setattr(api, '_cache', {})
+    d = api._process(path.read_bytes(), path.name, None, None, 'balanced', 'scan', ('scan',))
+    assert d['text'] == 'vision\n\nCPU'
+    assert d['meta']['page_engines'] == ['ai-vision', 'rapidocr']
