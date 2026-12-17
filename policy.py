@@ -1,8 +1,8 @@
 """Policy de routage OCR — encode les forces mesurées du panel (benchmark figé).
 
 Principe : décider le moteur le moins coûteux qui suffit, en cascade.
-1. Signaux structurels gratuits d'abord (couche texte PDF -> extraction directe).
-2. Hint explicite de l'appelant (le signal le plus fiable, gratuit).
+1. Hint explicite, si fourni.
+2. Sinon, extraction directe si le PDF contient plus de 50 caractères.
 3. Défaut : RapidOCR (CPU gratuit) ; escalade API à l'exécution selon la structure et la confiance.
 
 Aucun appel ML pour la décision elle-même : le routage est quasi gratuit.
@@ -44,18 +44,22 @@ class DocType(str, Enum):
     UNKNOWN = "unknown"
 
 
-# Force mesurée par moteur (0-1) sur chaque critère du benchmark.
+# Panel : F1 imprimé/PDF, rappel des références et membres, couverture photo.
+# checkbox = consigne générique ; checkbox_targeted = consigne ciblée.
+# Les mesures PDF du panel portent sur trois pages rendues, pas le PDF natif.
 STRENGTHS: dict[Engine, dict[str, float]] = {
-    Engine.PDF_TEXT:        {"native_pdf": 1.00},
-    Engine.RAPIDOCR:        {"printed_image": 0.90, "table": 1.00, "form": 0.64,
-                             "checkbox": 0.00, "scanned_pdf": 0.85},
-    Engine.GATEWAY_VISION:  {"printed_image": 0.98, "table": 0.95, "form": 0.66,
-                             "checkbox": 0.00, "whiteboard": 0.96, "scanned_pdf": 0.89},
-    Engine.GATEWAY_THINKING: {"printed_image": 0.99, "table": 0.92, "form": 0.64,
-                              "checkbox": 0.09, "whiteboard": 0.71, "scanned_pdf": 0.90},
+    Engine.PDF_TEXT: {"native_pdf": 1.00},
+    Engine.RAPIDOCR: {"printed_image": .961, "table": 1., "form": .636,
+                      "checkbox": 0., "whiteboard": .585, "scanned_pdf": .909},
+    Engine.GATEWAY_VISION: {"printed_image": .986, "table": .95, "form": .66,
+                            "checkbox": 0., "checkbox_targeted": .55,
+                            "whiteboard": .96, "scanned_pdf": .89},
+    Engine.GATEWAY_THINKING: {"printed_image": .978, "table": .92, "form": .64,
+                              "checkbox": .09, "checkbox_targeted": .80,
+                              "whiteboard": .95, "scanned_pdf": .90},
 }
 
-# Coût relatif (latence relative ; 1 = le moins cher). Pour la pondération.
+# Coût relatif par appel, sans unité monétaire.
 COST: dict[Engine, float] = {
     Engine.PDF_TEXT: 0.01,
     Engine.RAPIDOCR: 0.10,

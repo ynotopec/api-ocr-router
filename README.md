@@ -1,30 +1,29 @@
 # OCR Router — API de routage OCR sans GPU
 
-Route chaque document (image ou PDF) vers le moteur OCR optimal, de la façon
-la moins coûteuse qui suffit. Décision traçable dans chaque réponse.
+Le routeur choisit un moteur par heuristiques, sans garantie d’optimalité.
+**Au 17 décembre 2026** : `main` décrit la v1.1 ; [l’API déployée](https://ocr-router.ailab.infocepo.com/docs)
+est en v1.0. Le [comparateur](https://ocr-router-eval.ailab.infocepo.com/#routes)
+sépare les deux essais locaux v1.1 des deux essais v1.0 sur ingress. Le corpus a
+servi à ajuster les règles. L’accord avec le moteur attendu n’est pas un score OCR.
 
 **Contraintes (2026-12-17)** : aucun déploiement de modèle nécessitant un GPU
 (LightOnOCR, GLM-OCR, Unlimited-OCR-2 exclus du runtime) ; pas de docling
 dans l'API (le dashboard `ocr-decision` le conserve comme référence de mesure).
 
-## Moteurs
+## Cascade de routage (`policy.py`)
 
-| Moteur | Nature | Coût relatif | Force mesurée (dataset « OCR-TO SEND ») |
-|---|---|---|---|
-| `pdf-text` | extraction couche texte PDF native | ~0 (gratuit, exact) | 1.00 |
-| `rapidocr` | OCR CPU local (PP-OCRv6 multi, ONNX) | bas | tableaux 1.00, imprimé 0.90, form 0.64, cases 0.00 |
-| `ai-vision` | gateway api-llm-custom (déjà déployée) | moyen | imprimé 0.98, tableau blanc 0.96, cases 0.00 (prompt générique) |
-| `ai-thinking` | gateway api-llm-custom (déjà déployée) | plus élevé | cases 0.09 (prompt générique), imprimé 0.99 |
+1. `hint` prioritaire, même pour un PDF. `native-pdf` exige un PDF avec du texte ;
+   `handwriting` et `checkbox` visent `ai-thinking`, `form` et `whiteboard` visent
+   `ai-vision`. `printed-image`, `table`, `scanned-pdf` et `unknown` lancent une sonde CPU.
+2. Sans hint, `pdf-text` extrait directement le texte si le PDF dépasse 50 caractères extraits.
+3. Sinon, sonde RapidOCR CPU. Texte vide, confiance absente ou inférieure à 0,75 :
+   `ai-vision` (`ai-thinking` en mode `best`) sauf règle de contenu prioritaire.
 
-## Cascade de routage (police : `policy.py`, pur et déterministe)
-
-1. **PDF avec couche texte** → extraction directe, zéro OCR (0.3 s mesuré).
-2. **Hint explicite** de l'appelant (`hint=handwriting|checkbox|table|form|...`)
-   → routage direct d'après les forces mesurées. Manuscrit/cases → `ai-thinking` ;
-   formulaire → `ai-vision` ; tableau → `rapidocr` (100 % mesuré, gratuit).
-3. **Sinon** → sonde `rapidocr` CPU gratuite. Si confiance moyenne < 0.75
-   (`SEUIL_ESCALADE`) → escalade gateway. Les imprimés simples restent sur le
-   CPU (confiance mesurée 0.96-0.98 sur le dataset).
+`GET /policy` donne des références du panel, en fractions : F1 imprimé et PDF rendu,
+rappel des références de tableau et des membres, couverture des post-it, exactitude
+des cases (`checkbox` générique, `checkbox_targeted` ciblé). Ces valeurs ne sont
+pas les résultats de la cascade. Les coûts sont relatifs, par appel, sonde comprise
+lorsqu’elle précède une escalade.
 
 **v1.1 — seconde décision `policy.refine`** avant le seuil : marqueurs de
 cases ou motifs de retour postal bruités → `ai-thinking` ; groupes de champs
@@ -46,14 +45,14 @@ clé = contenu + hint + qualité).
 
 - `POST /ocr` — multipart : `file` (image ou PDF), optionnels `hint`, `quality`
   (`fast|balanced|best`). Réponse : `text`, `engine`, `doc_type`,
-  `routing_confidence`, `ocr_confidence`, `reason`, `seconds`, `meta`, `cached`.
+  `routing_confidence`, `ocr_confidence`, `reason`, `seconds`, `total_seconds`, `md5`, `meta`, `cached`.
 - `GET /health`, `GET /policy` (table de routage transparente).
 
 Exemple :
 
 ```bash
-curl -F "file=@scan.pdf" https://.../ocr
-curl -F "file=@lettre.jpg" -F "hint=handwriting" https://.../ocr
+curl -F "file=@scan.pdf" http://127.0.0.1:8951/ocr
+curl -F "file=@lettre.jpg" -F "hint=handwriting" http://127.0.0.1:8951/ocr
 ```
 
 ## Lancer
@@ -61,13 +60,17 @@ curl -F "file=@lettre.jpg" -F "hint=handwriting" https://.../ocr
 ```bash
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python fastapi uvicorn python-multipart \
-    pypdfium2 rapidocr onnxruntime httpx pytest
-.venv/bin/python -m pytest test_router.py -q
-.venv/bin/uvicorn app:app --host 0.0.0.0 --port 8951
+    pypdfium2 rapidocr onnxruntime httpx pytest PyYAML
+.venv/bin/python -m pytest -q
+.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8951
 ```
 
-Gateway : `OCR_GATEWAY_BASE_URL` / `OCR_GATEWAY_API_KEY` en env, sinon
-lecture de `~/.hermes/config.yaml` (modèle par défaut `custom`).
+Deux tests sont ignorés sans le corpus privé `~/work/api-ocr/eval/dataset`.
+Gateway : définir les deux variables décrites dans [SECRETS.md](SECRETS.md)
+ou utiliser la section `model` de Hermes. Les documents peuvent être transmis
+à la gateway ; le nom de fichier n’anonymise pas le contenu. L’API n’intègre
+pas d’authentification. Contrôler l’accès en amont et éviter les documents
+sensibles sur un ingress public. Le cache conserve le texte en mémoire.
 
 ## Déploiement K8s (microk8s, ns `demo1`)
 
@@ -80,12 +83,12 @@ ancrée sur le sha256 des sources, ingress `public` + TLS cert-manager.
 bash deploy.sh   # idempotent : secret + ConfigMap versionnée + apply + rollout status
 ```
 
-- Secret gateway `ocr-router-gateway` : créé une fois depuis `~/.hermes/config.yaml` (voir `SECRETS.md`).
+- Secret gateway `ocr-router-gateway` : créé une fois (Python 3 + PyYAML sur le poste de déploiement) (voir `SECRETS.md`).
 - Vérification : `curl https://ocr-router.ailab.infocepo.com/health` ; parité
-  code repo ↔ pod : `sha256sum` des 3 fichiers vs `kubectl exec ... /srv/app`.
+  code repo ↔ pod : `sha256sum` de `app.py engines.py policy.py gateway_config.py` vs `kubectl exec ... /srv/app`.
 - Redéploie quand le code change (nouveau sha → nouvelle ConfigMap + rollout).
 
-## Validation (2026-12-17, documents réels du dataset)
+## Exemples historiques avec et sans hint, hors comparaison automatique (2026-12-17, documents réels du dataset)
 
 | Cas | Routage | Temps | Résultat |
 |---|---|---|---|
@@ -101,14 +104,14 @@ bash deploy.sh   # idempotent : secret + ConfigMap versionnée + apply + rollout
 - `policy.py` — politique de routage (forces mesurées, coûts, hints) — pur.
 - `engines.py` — adapters moteur (PDF text, RapidOCR, gateway).
 - `app.py` — API FastAPI (cascade, escalade, cache md5).
-- `test_router.py` — tests (policy pur + intégration API sur dataset réel).
+- `test_router.py`, `test_gateway.py` — tests (policy pur + intégration API sur dataset réel).
 - `verify_routes.py` — rejeu multipart local hors production, sans cache ni hint.
 
 ## Limites connues
 
 - Forces manuscrites des moteurs gateway **extrapolées** (aucun moteur
   manuscrit mesuré hors GPU dans le benchmark) — le hint `handwriting` envoie
-  vers `ai-thinking` (meilleure qualité globale disponible sans GPU).
+  vers `ai-thinking`.
 - RapidOCR ne rend pas les états de cases à cocher (0 % mesuré) : d'où le
   routage direct gateway pour ce type.
 - PDF scannés : sonde page par page, escalade sur la première page seulement

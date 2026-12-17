@@ -5,8 +5,8 @@ Moteurs : extraction couche texte PDF (gratuit), RapidOCR (CPU local),
 gateway api-llm-custom (ai-vision / ai-thinking, déjà déployés).
 
 Cascade efficiente :
-1. PDF avec couche texte -> extraction directe (zéro OCR).
-2. Hint explicite de l'appelant -> routage direct (signal gratuit le plus fiable).
+1. Hint explicite si fourni.
+2. Sinon, PDF avec plus de 50 caractères -> extraction directe.
 3. Sinon -> sonde RapidOCR CPU ; si confiance faible (< SEUIL_ESCALADE)
    ou type fragile -> escalade gateway (qualité d'abord).
 
