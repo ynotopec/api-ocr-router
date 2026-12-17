@@ -1,0 +1,101 @@
+# Déploiement API routeur OCR — python:3.12-slim + deps pip épinglées (initContainer)
+# Code applicatif via ConfigMap ancrée sur le sha256 des sources (nom + annotation).
+# Placeholders rendus par deploy.sh : __CODE_CM__, __CODE_SHA__
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ocr-router
+  labels:
+    app: ocr-router
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ocr-router
+  strategy:
+    type: Recreate  # cache md5 en mémoire par pod : un seul pod à la fois
+  template:
+    metadata:
+      labels:
+        app: ocr-router
+      annotations:
+        ocr-router.infocepo.com/code-checksum: "__CODE_SHA__"
+    spec:
+      initContainers:
+        - name: install-deps
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          command:
+            - pip3
+            - install
+            - --no-cache-dir
+            - fastapi==0.168.2
+            - uvicorn==0.58.0
+            - python-multipart==0.0.36
+            - pypdfium2==5.15.2
+            - rapidocr==3.10.1
+            - onnxruntime==1.32.0
+            - --target
+            - /packages
+          volumeMounts:
+            - name: pip-packages
+              mountPath: /packages
+      containers:
+        - name: ocr-router
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          workingDir: /srv/app
+          command:
+            - python3
+            - -m
+            - uvicorn
+            - app:app
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8951"
+          env:
+            - name: PYTHONPATH
+              value: /packages
+            - name: OCR_GATEWAY_BASE_URL
+              value: https://api-llm-custom.ailab.infocepo.com/v1
+            - name: OCR_GATEWAY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ocr-router-gateway
+                  key: api-key
+          ports:
+            - containerPort: 8951
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8951
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8951
+            initialDelaySeconds: 20
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: app-code
+              mountPath: /srv/app
+              readOnly: true
+            - name: pip-packages
+              mountPath: /packages
+              readOnly: true
+      volumes:
+        - name: app-code
+          configMap:
+            name: "__CODE_CM__"
+        - name: pip-packages
+          emptyDir: {}

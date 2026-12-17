@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ocr-router-svc
+  labels:
+    app: ocr-router
+spec:
+  selector:
+    app: ocr-router
+  ports:
+    - name: http
+      protocol: TCP
+      port: 8951
+      targetPort: 8951

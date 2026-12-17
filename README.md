@@ -56,6 +56,22 @@ uv pip install --python .venv/bin/python fastapi uvicorn python-multipart \
 Gateway : `OCR_GATEWAY_BASE_URL` / `OCR_GATEWAY_API_KEY` en env, sinon
 lecture de `~/.hermes/config.yaml` (modèle par défaut `custom`).
 
+## Déploiement K8s (microk8s, ns `demo1`)
+
+`https://ocr-router.ailab.infocepo.com` — pattern cluster : image publique
+`python:3.12-slim` (aarch64), dépendances épinglées installées par un
+initContainer pip (`--target /packages`), code applicatif via ConfigMap
+ancrée sur le sha256 des sources, ingress `public` + TLS cert-manager.
+
+```bash
+bash deploy.sh   # idempotent : secret + ConfigMap versionnée + apply + rollout status
+```
+
+- Secret gateway `ocr-router-gateway` : créé une fois depuis `~/.hermes/config.yaml` (voir `SECRETS.md`).
+- Vérification : `curl https://ocr-router.ailab.infocepo.com/health` ; parité
+  code repo ↔ pod : `sha256sum` des 3 fichiers vs `kubectl exec ... /srv/app`.
+- Redéploie quand le code change (nouveau sha → nouvelle ConfigMap + rollout).
+
 ## Validation (2026-12-17, documents réels du dataset)
 
 | Cas | Routage | Temps | Résultat |
