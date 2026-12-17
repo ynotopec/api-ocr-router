@@ -119,6 +119,7 @@ def test_policy_endpoint(server):
     assert d["seuil_escalade"] == 0.75
 
 
+@pytest.mark.skipif(not PDF_TEXT.is_file(), reason='PDF privé absent')
 def test_ocr_pdf_couche_texte(server):
     """PDF natif : extraction directe, aucun OCR, très rapide."""
     import urllib.request, uuid
@@ -138,6 +139,7 @@ def test_ocr_pdf_couche_texte(server):
     assert d["total_seconds"] < 5
 
 
+@pytest.mark.skipif(not (DATASET / 'layout_analysis/requete/1.png').is_file(), reason='Image privée absente')
 def test_ocr_image_imprimee_sonde_rapidocr(server):
     """Image imprimée simple : RapidOCR CPU, pas d'escalade."""
     import urllib.request, uuid, json
@@ -164,7 +166,7 @@ def test_ocr_image_imprimee_sonde_rapidocr(server):
 def test_hint_invalide_rejete(server):
     import urllib.request, uuid
     boundary = uuid.uuid4().hex
-    img = (DATASET / "layout_analysis" / "requete" / "1.png").read_bytes()
+    img = b'validation before OCR'
     body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
             f"filename=\"req.png\"\r\nContent-Type: image/png\r\n\r\n").encode() + img \
            + (f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"hint\"\r\n\r\nzaizon\r\n"
