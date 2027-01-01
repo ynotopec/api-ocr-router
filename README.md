@@ -1,10 +1,7 @@
 # OCR Router — API de routage OCR sans GPU
 
 Le routeur choisit un moteur par heuristiques, sans garantie d’optimalité.
-**Au 17 décembre 2026** : `main` décrit la v1.1 ; [l’API déployée](https://ocr-router.ailab.infocepo.com/docs)
-est en v1.0. Le [comparateur](https://ocr-router-eval.ailab.infocepo.com/#routes)
-sépare les deux essais locaux v1.1 des deux essais v1.0 sur ingress. Le corpus a
-servi à ajuster les règles. L’accord avec le moteur attendu n’est pas un score OCR.
+**Au 1er janvier 2027** : `main` décrit la v1.2 ; [l’API déployée](https://ocr-router.ailab.infocepo.com/docs) suit `main`. Le [comparateur](https://ocr-router-eval.ailab.infocepo.com/#routes) sépare les deux essais locaux v1.1 des deux essais v1.0 sur ingress. Le corpus a servi à ajuster les règles. L’accord avec le moteur attendu n’est pas un score OCR.
 
 **Contraintes (2026-12-17)** : aucun déploiement de modèle nécessitant un GPU
 (LightOnOCR, GLM-OCR, Unlimited-OCR-2 exclus du runtime) ; pas de docling
@@ -103,9 +100,10 @@ bash deploy.sh   # idempotent : secret + ConfigMap versionnée + apply + rollout
 
 - `policy.py` — politique de routage (forces mesurées, coûts, hints) — pur.
 - `engines.py` — adapters moteur (PDF text, RapidOCR, gateway).
-- `app.py` — API FastAPI (cascade, escalade, cache md5).
+- `app.py` — API FastAPI (cascade, escalade, cache md5 borné, limite upload).
 - `test_router.py`, `test_gateway.py` — tests (policy pur + intégration API sur dataset réel).
 - `verify_routes.py` — rejeu multipart local hors production, sans cache ni hint.
+- `LICENSE` — MIT.
 
 ## Limites connues
 
@@ -116,7 +114,14 @@ bash deploy.sh   # idempotent : secret + ConfigMap versionnée + apply + rollout
   routage direct gateway pour ce type.
 - PDF scannés : sonde page par page, escalade sur la première page seulement
   (garde-fou coût) — un PDF scanné long peut donc garder des pages CPU.
-- Cache en mémoire (process) : pas de persistance au redémarrage.
+- Cache en mémoire (process) : pas de persistance au redémarrage ; borné à
+  `MAX_CACHE_ENTRIES` entrées (éviction FIFO), upload borné à `MAX_UPLOAD_MB`.
+- API publique sans authentification : garde-fous côté ingress (taille de
+  corps 25 Mo, 30 requêtes/minute/IP). Éviter les documents sensibles.
+
+## Licence
+
+MIT — voir [LICENSE](LICENSE).
 
 ## Rejeu local hors production
 
