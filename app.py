@@ -32,16 +32,25 @@ from policy import Decision, DocFeatures, DocType, Engine
 
 app = FastAPI(
     title="OCR Router",
-    version="1.1.0",
+    version="1.2.0",
     description=("Route OCR sans GPU : extraction PDF native, RapidOCR CPU, "
                  "gateway API. Décision traçable dans chaque réponse."),
 )
 
 SEUIL_ESCALADE = policy.SEUIL_ESCALADE          # confiance RapidOCR moyenne sous laquelle on escalade
 MAX_PDF_PAGES = 20             # garde-fou PDF scanné
+MAX_UPLOAD_MB = 25             # garde-fou mémoire/DoS (aligné ingress proxy-body-size)
+MAX_CACHE_ENTRIES = 128        # cache borné : éviction FIFO des entrées les plus anciennes
 _rapidocr = engines.RapidOcrEngine()
 _gateway = engines.GatewayEngine()
-_cache: dict[str, dict] = {}   # md5 -> réponse (déduplation, même esprit que le dataset)
+_cache: dict[tuple, dict] = {}   # (md5, hint, qualité) -> réponse (déduplation)
+
+
+def _cache_put(key: tuple, value: dict) -> None:
+    """Écrit le cache en bornant sa taille (FIFO, ordre d'insertion)."""
+    _cache[key] = value
+    while len(_cache) > MAX_CACHE_ENTRIES:
+        _cache.pop(next(iter(_cache)))
 
 
 def _sniff_pdf(data: bytes) -> bool:
@@ -117,6 +126,8 @@ async def ocr(file: UploadFile = File(...),
     data = await file.read()
     if not data:
         raise HTTPException(422, "fichier vide")
+    if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(413, f"fichier > {MAX_UPLOAD_MB} Mo refusé")
     # clé de cache = contenu + routage : même fichier, hints différents peuvent
     # router différemment -> deux entrées distinctes
     digest = hashlib.md5(data).hexdigest()
@@ -198,7 +209,7 @@ def _process(data: bytes, filename: str, hint: str | None, hint_type,
                 "seconds": result.seconds, "total_seconds": round(time.perf_counter() - t0, 2),
                 "meta": result.meta, "cached": False, "md5": digest}
         if not (result.meta or {}).get('failed_escalation'):
-            _cache[cache_key] = resp
+            _cache_put(cache_key, resp)
         return resp
     finally:
         tmp.unlink(missing_ok=True)

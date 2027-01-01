@@ -230,3 +230,24 @@ def test_scan_preserves_pages(monkeypatch, tmp_path):
     d = api._process(path.read_bytes(), path.name, None, None, 'balanced', 'scan', ('scan',))
     assert d['text'] == 'vision\n\nCPU'
     assert d['meta']['page_engines'] == ['ai-vision', 'rapidocr']
+
+
+def test_upload_au_dessus_de_la_limite_rejete(monkeypatch):
+    """Garde-fou DoS : au-delà de MAX_UPLOAD_MB, 413 avant tout OCR."""
+    import app as api
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(api, 'MAX_UPLOAD_MB', 0)
+    r = TestClient(api.app).post('/ocr', files={'file': ('x.png', b'depasse-la-limite')})
+    assert r.status_code == 413
+
+
+def test_cache_borne_eviction_fifo(monkeypatch):
+    """Le cache mémoire est borné : les entrées les plus anciennes sortent."""
+    import app as api
+    monkeypatch.setattr(api, 'MAX_CACHE_ENTRIES', 2)
+    cache = {}
+    monkeypatch.setattr(api, '_cache', cache)
+    for i in range(5):
+        api._cache_put((f'k{i}',), {'i': i})
+    assert len(cache) == 2
+    assert list(cache) == [('k3',), ('k4',)]
