@@ -21,10 +21,24 @@ spec:
       annotations:
         ocr-router.infocepo.com/code-checksum: "__CODE_SHA__"
     spec:
+      # Durcissement : exécution sans root, rootfs lecture seule, seccomp RuntimeDefault.
+      # fsGroup rend les emptyDir (/packages, /tmp) écritibles par uid 65534 (nobody).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      # Appel gateway jusqu'à 300 s : laisser uvicorn finir les requêtes en vol.
+      terminationGracePeriodSeconds: 310
       initContainers:
         - name: install-deps
           image: python:3.12-slim
           imagePullPolicy: IfNotPresent
+          env:
+            - name: HOME
+              value: /tmp
           command:
             - pip3
             - install
@@ -40,11 +54,18 @@ spec:
           volumeMounts:
             - name: pip-packages
               mountPath: /packages
+            - name: tmp
+              mountPath: /tmp
       containers:
         - name: ocr-router
           image: python:3.12-slim
           imagePullPolicy: IfNotPresent
           workingDir: /srv/app
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           command:
             - python3
             - -m
@@ -96,9 +117,13 @@ spec:
             - name: pip-packages
               mountPath: /packages
               readOnly: true
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: app-code
           configMap:
             name: "__CODE_CM__"
         - name: pip-packages
+          emptyDir: {}
+        - name: tmp
           emptyDir: {}
