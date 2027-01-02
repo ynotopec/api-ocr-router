@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -44,22 +45,24 @@ MAX_CACHE_ENTRIES = 128        # cache borné : éviction FIFO des entrées les 
 _rapidocr = engines.RapidOcrEngine()
 _gateway = engines.GatewayEngine()
 _cache: dict[tuple, dict] = {}   # (md5, hint, qualité) -> réponse (déduplation)
+_cache_lock = threading.Lock()   # insère+évince sous verrou court (jamais pendant l'OCR)
 
 
 def _cache_put(key: tuple, value: dict) -> None:
     """Écrit le cache en bornant sa taille (FIFO, ordre d'insertion).
 
-    Tolérant à l'éviction concurrente (threadpool) : garde StopIteration et
-    pop à défaut — deux workers qui évictent en même temps ne peuvent pas
-    produire de KeyError/StopIteration.
+    Insérer et éviter est une opération composée : sous threadpool, deux
+    workers simultanés peuvent sinon produire KeyError/StopIteration. Le
+    verrou ne couvre que le dict, jamais l'OCR.
     """
-    _cache[key] = value
-    while len(_cache) > MAX_CACHE_ENTRIES:
-        try:
-            oldest = next(iter(_cache))
-        except StopIteration:
-            break
-        _cache.pop(oldest, None)
+    with _cache_lock:
+        _cache[key] = value
+        while len(_cache) > MAX_CACHE_ENTRIES:
+            try:
+                oldest = next(iter(_cache))
+            except StopIteration:
+                break
+            _cache.pop(oldest, None)
 
 
 def _sniff_pdf(data: bytes) -> bool:
@@ -145,10 +148,14 @@ async def ocr(file: UploadFile = File(...),
     # router différemment -> deux entrées distinctes
     digest = hashlib.md5(data).hexdigest()
     cache_key = (digest, hint, quality)
-    if cache_key in _cache:
-        cached = dict(_cache[cache_key])
-        cached["cached"] = True
-        return JSONResponse(cached)
+    # Lecture ATOMIQUE en une seule opération : « test d'appartenance puis
+    # accès par clé » n'est pas atomique — une éviction concurrente entre les
+    # deux lèverait KeyError (500). .get() sous GIL est indivisible.
+    cached = _cache.get(cache_key)
+    if cached is not None:
+        payload = dict(cached)
+        payload["cached"] = True
+        return JSONResponse(payload)
 
     # Blocant : threadpool pour que la boucle d'événements (donc /health et
     # les probes) reste réactive pendant un OCR long (sinon liveness tue le

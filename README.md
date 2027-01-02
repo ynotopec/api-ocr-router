@@ -117,8 +117,11 @@ bash deploy.sh   # idempotent : secret + ConfigMap versionnée + apply + rollout
 - Cache en mémoire (process) : pas de persistance au redémarrage ; borné à
   128 entrées (`MAX_CACHE_ENTRIES`, éviction FIFO), upload borné à 25 Mo
   (`MAX_UPLOAD_MB`, refus HTTP 413, lecture bornée côté RAM).
-- API publique sans authentification : garde-fous côté ingress (taille de
-  corps 25 Mo, 30 requêtes/minute/IP). Éviter les documents sensibles.
+- API publique sans authentification : garde-fous **applicatifs effectifs**
+  (25 Mo → HTTP 413, lecture bornée en RAM). Annotations ingress configurées
+  (proxy-body-size 25m, limit-rpm 30/IP) mais proxy-body-size est mesurée
+  **ignorée** par le contrôleur nginx de ce cluster et limit-rpm non confirmé
+  sous charge — configuré ≠ garanti. Éviter les documents sensibles.
 
 ## Licence
 

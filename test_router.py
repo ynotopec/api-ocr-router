@@ -251,3 +251,52 @@ def test_cache_borne_eviction_fifo(monkeypatch):
         api._cache_put((f'k{i}',), {'i': i})
     assert len(cache) == 2
     assert list(cache) == [('k3',), ('k4',)]
+
+
+def test_limite_upload_exacte_acceptee(monkeypatch):
+    """Borne : exactement MAX_UPLOAD_MB est accepté, +1 octet -> 413."""
+    import app as api
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(api, 'MAX_UPLOAD_MB', 1)
+    monkeypatch.setattr(api, '_process', lambda *a, **k: {'text': 'x', 'engine': 'mock'})
+    client = TestClient(api.app)
+    r = client.post('/ocr', files={'file': ('x.png', b'a' * (1024 * 1024))})
+    assert r.status_code == 200
+    r = client.post('/ocr', files={'file': ('x.png', b'a' * (1024 * 1024 + 1))})
+    assert r.status_code == 413
+
+
+def test_cache_sous_concurrence(monkeypatch):
+    """Insersions/évicitions concurrentes + lectures façon endpoint : aucune
+    exception (KeyError/StopIteration) et taille bornée en permanence."""
+    import threading
+    import app as api
+    monkeypatch.setattr(api, 'MAX_CACHE_ENTRIES', 50)
+    cache = {}
+    monkeypatch.setattr(api, '_cache', cache)
+    errors = []
+
+    def writer(start):
+        try:
+            for i in range(start, start + 300):
+                api._cache_put((f'k{i}',), {'i': i})
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def reader():
+        try:
+            for i in range(300):
+                hit = cache.get((f'k{i % 400}',))
+                if hit is not None:
+                    _ = dict(hit)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = ([threading.Thread(target=writer, args=(n * 300,)) for n in range(4)]
+               + [threading.Thread(target=reader) for _ in range(2)])
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    assert len(cache) <= 50
