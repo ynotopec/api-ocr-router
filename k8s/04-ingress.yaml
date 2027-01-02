@@ -8,6 +8,10 @@ metadata:
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
     nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+    # Garde-fous API publique : taille alignée sur MAX_UPLOAD_MB (app.py),
+    # débit par IP borné (l'API n'a pas d'authentification propre).
+    nginx.ingress.kubernetes.io/proxy-body-size: "25m"
+    nginx.ingress.kubernetes.io/limit-rpm: "30"
 spec:
   ingressClassName: public
   rules:

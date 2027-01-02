@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -32,16 +33,36 @@ from policy import Decision, DocFeatures, DocType, Engine
 
 app = FastAPI(
     title="OCR Router",
-    version="1.1.0",
+    version="1.2.0",
     description=("Route OCR sans GPU : extraction PDF native, RapidOCR CPU, "
                  "gateway API. Décision traçable dans chaque réponse."),
 )
 
 SEUIL_ESCALADE = policy.SEUIL_ESCALADE          # confiance RapidOCR moyenne sous laquelle on escalade
 MAX_PDF_PAGES = 20             # garde-fou PDF scanné
+MAX_UPLOAD_MB = 25             # garde-fou mémoire/DoS (aligné ingress proxy-body-size)
+MAX_CACHE_ENTRIES = 128        # cache borné : éviction FIFO des entrées les plus anciennes
 _rapidocr = engines.RapidOcrEngine()
 _gateway = engines.GatewayEngine()
-_cache: dict[str, dict] = {}   # md5 -> réponse (déduplation, même esprit que le dataset)
+_cache: dict[tuple, dict] = {}   # (md5, hint, qualité) -> réponse (déduplation)
+_cache_lock = threading.Lock()   # insère+évince sous verrou court (jamais pendant l'OCR)
+
+
+def _cache_put(key: tuple, value: dict) -> None:
+    """Écrit le cache en bornant sa taille (FIFO, ordre d'insertion).
+
+    Insérer et éviter est une opération composée : sous threadpool, deux
+    workers simultanés peuvent sinon produire KeyError/StopIteration. Le
+    verrou ne couvre que le dict, jamais l'OCR.
+    """
+    with _cache_lock:
+        _cache[key] = value
+        while len(_cache) > MAX_CACHE_ENTRIES:
+            try:
+                oldest = next(iter(_cache))
+            except StopIteration:
+                break
+            _cache.pop(oldest, None)
 
 
 def _sniff_pdf(data: bytes) -> bool:
@@ -114,17 +135,27 @@ async def ocr(file: UploadFile = File(...),
             raise HTTPException(422, f"hint inconnu: {hint} "
                                      f"(attendu: {[t.value for t in DocType]})")
 
-    data = await file.read()
+    # Lecture bornée : seul limite+1 octet est chargé en RAM. Un corps
+    # volumineux reste spoolé sur disque (Starlette) et est jeté sans être
+    # entièrement lu — l'annotation ingress proxy-body-size n'est pas
+    # appliquée par le contrôleur de ce cluster (mesuré 2027-01-01).
+    data = await file.read(MAX_UPLOAD_MB * 1024 * 1024 + 1)
     if not data:
         raise HTTPException(422, "fichier vide")
+    if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(413, f"fichier > {MAX_UPLOAD_MB} Mo refusé")
     # clé de cache = contenu + routage : même fichier, hints différents peuvent
     # router différemment -> deux entrées distinctes
     digest = hashlib.md5(data).hexdigest()
     cache_key = (digest, hint, quality)
-    if cache_key in _cache:
-        cached = dict(_cache[cache_key])
-        cached["cached"] = True
-        return JSONResponse(cached)
+    # Lecture ATOMIQUE en une seule opération : « test d'appartenance puis
+    # accès par clé » n'est pas atomique — une éviction concurrente entre les
+    # deux lèverait KeyError (500). .get() sous GIL est indivisible.
+    cached = _cache.get(cache_key)
+    if cached is not None:
+        payload = dict(cached)
+        payload["cached"] = True
+        return JSONResponse(payload)
 
     # Blocant : threadpool pour que la boucle d'événements (donc /health et
     # les probes) reste réactive pendant un OCR long (sinon liveness tue le
@@ -198,7 +229,7 @@ def _process(data: bytes, filename: str, hint: str | None, hint_type,
                 "seconds": result.seconds, "total_seconds": round(time.perf_counter() - t0, 2),
                 "meta": result.meta, "cached": False, "md5": digest}
         if not (result.meta or {}).get('failed_escalation'):
-            _cache[cache_key] = resp
+            _cache_put(cache_key, resp)
         return resp
     finally:
         tmp.unlink(missing_ok=True)
