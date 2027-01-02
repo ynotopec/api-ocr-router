@@ -47,10 +47,19 @@ _cache: dict[tuple, dict] = {}   # (md5, hint, qualité) -> réponse (déduplati
 
 
 def _cache_put(key: tuple, value: dict) -> None:
-    """Écrit le cache en bornant sa taille (FIFO, ordre d'insertion)."""
+    """Écrit le cache en bornant sa taille (FIFO, ordre d'insertion).
+
+    Tolérant à l'éviction concurrente (threadpool) : garde StopIteration et
+    pop à défaut — deux workers qui évictent en même temps ne peuvent pas
+    produire de KeyError/StopIteration.
+    """
     _cache[key] = value
     while len(_cache) > MAX_CACHE_ENTRIES:
-        _cache.pop(next(iter(_cache)))
+        try:
+            oldest = next(iter(_cache))
+        except StopIteration:
+            break
+        _cache.pop(oldest, None)
 
 
 def _sniff_pdf(data: bytes) -> bool:
@@ -123,7 +132,11 @@ async def ocr(file: UploadFile = File(...),
             raise HTTPException(422, f"hint inconnu: {hint} "
                                      f"(attendu: {[t.value for t in DocType]})")
 
-    data = await file.read()
+    # Lecture bornée : seul limite+1 octet est chargé en RAM. Un corps
+    # volumineux reste spoolé sur disque (Starlette) et est jeté sans être
+    # entièrement lu — l'annotation ingress proxy-body-size n'est pas
+    # appliquée par le contrôleur de ce cluster (mesuré 2027-01-01).
+    data = await file.read(MAX_UPLOAD_MB * 1024 * 1024 + 1)
     if not data:
         raise HTTPException(422, "fichier vide")
     if len(data) > MAX_UPLOAD_MB * 1024 * 1024:

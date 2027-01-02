@@ -115,7 +115,8 @@ bash deploy.sh   # idempotent : secret + ConfigMap versionnée + apply + rollout
 - PDF scannés : sonde page par page, escalade sur la première page seulement
   (garde-fou coût) — un PDF scanné long peut donc garder des pages CPU.
 - Cache en mémoire (process) : pas de persistance au redémarrage ; borné à
-  `MAX_CACHE_ENTRIES` entrées (éviction FIFO), upload borné à `MAX_UPLOAD_MB`.
+  128 entrées (`MAX_CACHE_ENTRIES`, éviction FIFO), upload borné à 25 Mo
+  (`MAX_UPLOAD_MB`, refus HTTP 413, lecture bornée côté RAM).
 - API publique sans authentification : garde-fous côté ingress (taille de
   corps 25 Mo, 30 requêtes/minute/IP). Éviter les documents sensibles.
 
